@@ -185,6 +185,80 @@ impl Type {
         Ok(res)
     }
 
+    fn clone_impl_with_budget(&self, depth: usize, budget: &mut u64) -> PartialVMResult<Type> {
+        self.apply_subst_with_budget(|idx, _, _| Ok(Type::TyParam(idx)), depth, budget)
+    }
+
+    fn apply_subst_with_budget<F>(
+        &self,
+        subst: F,
+        depth: usize,
+        budget: &mut u64,
+    ) -> PartialVMResult<Type>
+    where
+        F: Fn(u16, usize, &mut u64) -> PartialVMResult<Type> + Copy,
+    {
+        if depth > TYPE_DEPTH_MAX {
+            return Err(PartialVMError::new(StatusCode::VM_MAX_TYPE_DEPTH_REACHED));
+        }
+        if *budget == 0 {
+            return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
+        }
+        *budget -= 1;
+        let res = match self {
+            Type::TyParam(idx) => {
+                // Refund the placeholder node so the substituted type accounts for its own nodes.
+                *budget += 1;
+                subst(*idx, depth, budget)?
+            }
+            Type::Bool => Type::Bool,
+            Type::U8 => Type::U8,
+            Type::U16 => Type::U16,
+            Type::U32 => Type::U32,
+            Type::U64 => Type::U64,
+            Type::U128 => Type::U128,
+            Type::U256 => Type::U256,
+            Type::Address => Type::Address,
+            Type::Signer => Type::Signer,
+            Type::Vector(ty) => Type::Vector(Arc::new(
+                ty.apply_subst_with_budget(subst, depth + 1, budget)?,
+            )),
+            Type::Reference(ty) => Type::Reference(Box::new(
+                ty.apply_subst_with_budget(subst, depth + 1, budget)?,
+            )),
+            Type::MutableReference(ty) => Type::MutableReference(Box::new(
+                ty.apply_subst_with_budget(subst, depth + 1, budget)?,
+            )),
+            Type::Struct(def_idx) => Type::Struct(*def_idx),
+            Type::StructInstantiation(def_idx, instantiation) => {
+                let mut inst = vec![];
+                for ty in &**instantiation {
+                    inst.push(ty.apply_subst_with_budget(subst, depth + 1, budget)?)
+                }
+                Type::StructInstantiation(*def_idx, Arc::new(inst))
+            }
+        };
+        Ok(res)
+    }
+
+    pub fn subst_with_budget(&self, ty_args: &[Type], budget: &mut u64) -> PartialVMResult<Type> {
+        self.apply_subst_with_budget(
+            |idx, depth, budget| match ty_args.get(idx as usize) {
+                Some(ty) => ty.clone_impl_with_budget(depth, budget),
+                None => Err(
+                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                        .with_message(format!(
+                            "type substitution failed: index out of bounds -- len {} got {}",
+                            ty_args.len(),
+                            idx
+                        )),
+                ),
+            },
+            1,
+            budget,
+        )
+    }
+
     pub fn subst(&self, ty_args: &[Type]) -> PartialVMResult<Type> {
         self.apply_subst(
             |idx, depth| match ty_args.get(idx as usize) {

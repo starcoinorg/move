@@ -1533,9 +1533,10 @@ impl<'a> Resolver<'a> {
             BinaryType::Module(module) => module.function_instantiation_at(idx.0),
             BinaryType::Script(script) => script.function_instantiation_at(idx.0),
         };
+        let mut budget = MAX_TYPE_INSTANTIATION_NODES;
         let mut instantiation = vec![];
         for ty in &func_inst.instantiation {
-            instantiation.push(ty.subst(type_params)?);
+            instantiation.push(ty.subst_with_budget(type_params, &mut budget)?);
         }
         Ok(instantiation)
     }
@@ -1571,26 +1572,19 @@ impl<'a> Resolver<'a> {
             BinaryType::Script(_) => unreachable!("Scripts cannot have type instructions"),
         };
 
-        // Before instantiating the type, count the # of nodes of all type arguments plus
-        // existing type instantiation.
-        // If that number is larger than MAX_TYPE_INSTANTIATION_NODES, refuse to construct this type.
-        // This prevents constructing larger and lager types via struct instantiation.
-        let mut sum_nodes = 1u64;
-        for ty in ty_args.iter().chain(struct_inst.instantiation.iter()) {
-            sum_nodes = sum_nodes.saturating_add(self.loader.count_type_nodes(ty));
-            if sum_nodes > MAX_TYPE_INSTANTIATION_NODES {
-                return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
-            }
-        }
-
+        // Account for the outer StructInstantiation node and enforce MAX_TYPE_INSTANTIATION_NODES
+        // during substitution so branching instantiations cannot blow up exponentially.
+        let mut budget = MAX_TYPE_INSTANTIATION_NODES.saturating_sub(1);
         Ok(Type::StructInstantiation(
             struct_inst.def,
-            Arc::new(struct_inst
-                .instantiation
-                .iter()
-                .map(|ty| ty.subst(ty_args))
-                .collect::<PartialVMResult<_>>()?,
-        )))
+            Arc::new(
+                struct_inst
+                    .instantiation
+                    .iter()
+                    .map(|ty| ty.subst_with_budget(ty_args, &mut budget))
+                    .collect::<PartialVMResult<_>>()?,
+            ),
+        ))
     }
 
     pub(crate) fn get_field_type(&self, idx: FieldHandleIndex) -> PartialVMResult<Type> {
@@ -1626,12 +1620,15 @@ impl<'a> Resolver<'a> {
                     .with_message("Struct Definition not resolved".to_string())
             })?;
 
+        let mut budget = MAX_TYPE_INSTANTIATION_NODES;
         let instantiation_types = field_instantiation
             .instantiation
             .iter()
-            .map(|inst_ty| inst_ty.subst(ty_args))
+            .map(|inst_ty| inst_ty.subst_with_budget(ty_args, &mut budget))
             .collect::<PartialVMResult<Vec<_>>>()?;
-        struct_type.fields[field_instantiation.offset].subst(&instantiation_types)
+        let mut field_budget = MAX_TYPE_INSTANTIATION_NODES;
+        struct_type.fields[field_instantiation.offset]
+            .subst_with_budget(&instantiation_types, &mut field_budget)
     }
 
     pub(crate) fn get_struct_fields(
@@ -1665,15 +1662,17 @@ impl<'a> Resolver<'a> {
                     .with_message("Struct Definition not resolved".to_string())
             })?;
 
+        let mut budget = MAX_TYPE_INSTANTIATION_NODES;
         let instantiation_types = struct_inst
             .instantiation
             .iter()
-            .map(|inst_ty| inst_ty.subst(ty_args))
+            .map(|inst_ty| inst_ty.subst_with_budget(ty_args, &mut budget))
             .collect::<PartialVMResult<Vec<_>>>()?;
+        let mut fields_budget = MAX_TYPE_TO_LAYOUT_NODES;
         struct_type
             .fields
             .iter()
-            .map(|ty| ty.subst(&instantiation_types))
+            .map(|ty| ty.subst_with_budget(&instantiation_types, &mut fields_budget))
             .collect::<PartialVMResult<Vec<_>>>()
     }
 
@@ -1691,7 +1690,8 @@ impl<'a> Resolver<'a> {
     ) -> PartialVMResult<Type> {
         let ty = self.single_type_at(idx);
         if !ty_args.is_empty() {
-            ty.subst(ty_args)
+            let mut budget = MAX_TYPE_INSTANTIATION_NODES;
+            ty.subst_with_budget(ty_args, &mut budget)
         } else {
             Ok(ty.clone())
         }
@@ -1741,15 +1741,18 @@ impl<'a> Resolver<'a> {
         idx: FieldInstantiationIndex,
         args: &[Type],
     ) -> PartialVMResult<Type> {
+        let mut budget = MAX_TYPE_INSTANTIATION_NODES.saturating_sub(1);
         match &self.binary {
             BinaryType::Module(module) => Ok(Type::StructInstantiation(
                 module.field_instantiations[idx.0 as usize].owner,
-                Arc::new(module.field_instantiations[idx.0 as usize]
-                    .instantiation
-                    .iter()
-                    .map(|ty| ty.subst(args))
-                    .collect::<PartialVMResult<Vec<_>>>()?,
-            ))),
+                Arc::new(
+                    module.field_instantiations[idx.0 as usize]
+                        .instantiation
+                        .iter()
+                        .map(|ty| ty.subst_with_budget(args, &mut budget))
+                        .collect::<PartialVMResult<Vec<_>>>()?,
+                ),
+            )),
             BinaryType::Script(_) => unreachable!("Scripts cannot have field instructions"),
         }
     }
@@ -2625,31 +2628,6 @@ impl Loader {
                 );
             }
         })
-    }
-
-    fn count_type_nodes(&self, ty: &Type) -> u64 {
-        let mut todo = vec![ty];
-        let mut result = 0;
-        while let Some(ty) = todo.pop() {
-            match ty {
-                Type::Vector(ty) => {
-                    result += 1;
-                    todo.push(ty);
-                }
-                Type::Reference(ty) | Type::MutableReference(ty) => {
-                    result += 1;
-                    todo.push(ty);
-                }
-                Type::StructInstantiation(_, ty_args) => {
-                    result += 1;
-                    todo.extend(ty_args.iter())
-                }
-                _ => {
-                    result += 1;
-                }
-            }
-        }
-        result
     }
 
     fn struct_gidx_to_type_layout(

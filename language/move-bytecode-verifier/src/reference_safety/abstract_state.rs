@@ -417,8 +417,12 @@ impl AbstractState {
         mut_: bool,
         local: LocalIndex,
     ) -> PartialVMResult<AbstractValue> {
-        // nothing to check in case borrow is mutable since the frame cannot have an full borrow/
-        // epsilon outgoing edge
+        // The frame root can acquire a full (epsilon) outgoing edge when its BorrowEdgeSet
+        // overflows MAX_EDGE_SET_SIZE. In that case `add_local_borrow` cannot factor the
+        // epsilon edge onto the new reference, so a mutable borrow would alias it.
+        if mut_ && self.has_full_borrows(self.frame_root()) {
+            return Err(self.error(StatusCode::BORROWLOC_EXISTS_BORROW_ERROR, offset));
+        }
         if !mut_ && self.is_local_mutably_borrowed(local) {
             return Err(self.error(StatusCode::BORROWLOC_EXISTS_BORROW_ERROR, offset));
         }
@@ -502,6 +506,12 @@ impl AbstractState {
     ) -> PartialVMResult<AbstractValue> {
         let vec_id = safe_unwrap!(vector.ref_id());
         if mut_ && !self.is_writable(vec_id) {
+            return Err(self.error(
+                StatusCode::VEC_BORROW_ELEMENT_EXISTS_MUTABLE_BORROW_ERROR,
+                offset,
+            ));
+        }
+        if !mut_ && !self.is_readable(vec_id, None) {
             return Err(self.error(
                 StatusCode::VEC_BORROW_ELEMENT_EXISTS_MUTABLE_BORROW_ERROR,
                 offset,

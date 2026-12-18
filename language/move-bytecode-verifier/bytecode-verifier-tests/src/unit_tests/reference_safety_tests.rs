@@ -420,3 +420,209 @@ fn test_copyloc_pop() {
         StatusCode::CONSTRAINT_NOT_SATISFIED
     );
 }
+
+#[test]
+fn test_frame_root_edge_overflow_mut_borrow_loc() {
+    use move_binary_format::file_format::{
+        Bytecode, CodeUnit, FunctionDefinition, FunctionHandle, FunctionHandleIndex,
+        IdentifierIndex, ModuleHandleIndex, Signature, SignatureIndex, SignatureToken,
+        Visibility::Public,
+    };
+    use move_core_types::identifier::Identifier;
+
+    let build_module = |num_dummy_locals: u8, imm_branches: bool, imm_final_borrow: bool| {
+        let mut m = move_binary_format::file_format::empty_module();
+        m.signatures.clear();
+
+        // sig 0: ()
+        m.signatures.push(Signature(vec![]));
+        // sig 1: (&mut u64, &mut u64) or (&u64, &u64)
+        let ref_ty = |is_imm: bool| {
+            if is_imm {
+                SignatureToken::Reference(Box::new(SignatureToken::U64))
+            } else {
+                SignatureToken::MutableReference(Box::new(SignatureToken::U64))
+            }
+        };
+        m.signatures.push(Signature(vec![
+            ref_ty(imm_final_borrow),
+            ref_ty(imm_branches),
+        ]));
+        // sig 2: locals for trigger: local 0 is ref, locals 1..=(1 + num_dummy_locals) are u64
+        let mut locals = vec![ref_ty(imm_branches)];
+        for _ in 0..=num_dummy_locals {
+            locals.push(SignatureToken::U64);
+        }
+        m.signatures.push(Signature(locals));
+
+        m.identifiers.push(Identifier::new("helper").unwrap());
+        m.identifiers.push(Identifier::new("trigger").unwrap());
+
+        m.function_handles.push(FunctionHandle {
+            module: ModuleHandleIndex(0),
+            name: IdentifierIndex(1),
+            parameters: SignatureIndex(1),
+            return_: SignatureIndex(0),
+            type_parameters: vec![],
+        });
+        m.function_handles.push(FunctionHandle {
+            module: ModuleHandleIndex(0),
+            name: IdentifierIndex(2),
+            parameters: SignatureIndex(0),
+            return_: SignatureIndex(0),
+            type_parameters: vec![],
+        });
+
+        // helper(a, b) { pop; pop; ret }
+        m.function_defs.push(FunctionDefinition {
+            function: FunctionHandleIndex(0),
+            visibility: Public,
+            is_entry: false,
+            acquires_global_resources: vec![],
+            code: Some(CodeUnit {
+                locals: SignatureIndex(0),
+                code: vec![
+                    Bytecode::MoveLoc(0),
+                    Bytecode::Pop,
+                    Bytecode::MoveLoc(1),
+                    Bytecode::Pop,
+                    Bytecode::Ret,
+                ],
+            }),
+        });
+
+        // trigger(): initialize locals 1..=(1 + num_dummy_locals), borrow each into local 0
+        // across separate conditional branches joining at `join_pc`, then borrow local 1 again
+        // and pass both references to helper.
+        let mut code = vec![];
+        for idx in 1..=(1 + num_dummy_locals) {
+            code.push(Bytecode::LdU64(idx as u64));
+            code.push(Bytecode::StLoc(idx));
+        }
+        let branch_targets: Vec<u8> = (2..=(1 + num_dummy_locals))
+            .chain(std::iter::once(1))
+            .collect();
+        let join_pc = (code.len() + branch_targets.len() * 4) as u16;
+        for idx in branch_targets {
+            code.push(if imm_branches {
+                Bytecode::ImmBorrowLoc(idx)
+            } else {
+                Bytecode::MutBorrowLoc(idx)
+            });
+            code.push(Bytecode::StLoc(0));
+            code.push(Bytecode::LdFalse);
+            code.push(Bytecode::BrTrue(join_pc));
+        }
+        assert_eq!(code.len() as u16, join_pc);
+        code.push(if imm_final_borrow {
+            Bytecode::ImmBorrowLoc(1)
+        } else {
+            Bytecode::MutBorrowLoc(1)
+        });
+        code.push(Bytecode::MoveLoc(0));
+        code.push(Bytecode::Call(FunctionHandleIndex(0)));
+        code.push(Bytecode::Ret);
+
+        m.function_defs.push(FunctionDefinition {
+            function: FunctionHandleIndex(1),
+            visibility: Public,
+            is_entry: false,
+            acquires_global_resources: vec![],
+            code: Some(CodeUnit {
+                locals: SignatureIndex(2),
+                code,
+            }),
+        });
+        m
+    };
+
+    // 11 locals (10 dummy + local 1) overflows MAX_EDGE_SET_SIZE=10 on frame_root -> local 0.
+    // MutBorrowLoc(1) must be rejected instead of producing aliased &mut references.
+    let m_mut_mut = build_module(10, false, false);
+    let err = move_bytecode_verifier::verify_module(&m_mut_mut).unwrap_err();
+    assert_eq!(err.major_status(), StatusCode::BORROWLOC_EXISTS_BORROW_ERROR);
+
+    // Overflow with immutable borrows + MutBorrowLoc(1) must also be rejected.
+    let m_imm_mut = build_module(10, true, false);
+    let err = move_bytecode_verifier::verify_module(&m_imm_mut).unwrap_err();
+    assert_eq!(err.major_status(), StatusCode::BORROWLOC_EXISTS_BORROW_ERROR);
+
+    // Overflow with mutable borrows + ImmBorrowLoc(1) must be rejected.
+    let m_mut_imm = build_module(10, false, true);
+    let err = move_bytecode_verifier::verify_module(&m_mut_imm).unwrap_err();
+    assert_eq!(err.major_status(), StatusCode::BORROWLOC_EXISTS_BORROW_ERROR);
+
+    // Overflow with immutable borrows + ImmBorrowLoc(1) is safe and should still pass.
+    let m_imm_imm = build_module(10, true, true);
+    move_bytecode_verifier::verify_module(&m_imm_imm).unwrap();
+}
+
+#[test]
+fn test_vec_imm_borrow_after_vec_mut_borrow_rejected() {
+    use move_binary_format::file_format::{
+        Bytecode, CodeUnit, FunctionDefinition, FunctionHandle, FunctionHandleIndex,
+        IdentifierIndex, ModuleHandleIndex, Signature, SignatureIndex, SignatureToken,
+        Visibility::Public,
+    };
+    use move_core_types::identifier::Identifier;
+
+    let mut m = move_binary_format::file_format::empty_module();
+    m.signatures.clear();
+    // sig 0: ()
+    m.signatures.push(Signature(vec![]));
+    // sig 1: u64 (element type for VecPack / VecMutBorrow / VecImmBorrow)
+    m.signatures.push(Signature(vec![SignatureToken::U64]));
+    // sig 2: locals: (vector<u64>, &mut vector<u64>, &mut u64, &u64)
+    m.signatures.push(Signature(vec![
+        SignatureToken::Vector(Box::new(SignatureToken::U64)),
+        SignatureToken::MutableReference(Box::new(SignatureToken::Vector(Box::new(
+            SignatureToken::U64,
+        )))),
+        SignatureToken::MutableReference(Box::new(SignatureToken::U64)),
+        SignatureToken::Reference(Box::new(SignatureToken::U64)),
+    ]));
+
+    m.identifiers.push(Identifier::new("f").unwrap());
+    m.function_handles.push(FunctionHandle {
+        module: ModuleHandleIndex(0),
+        name: IdentifierIndex(1),
+        parameters: SignatureIndex(0),
+        return_: SignatureIndex(0),
+        type_parameters: vec![],
+    });
+    m.function_defs.push(FunctionDefinition {
+        function: FunctionHandleIndex(0),
+        visibility: Public,
+        is_entry: false,
+        acquires_global_resources: vec![],
+        code: Some(CodeUnit {
+            locals: SignatureIndex(2),
+            code: vec![
+                Bytecode::LdU64(1),
+                Bytecode::VecPack(SignatureIndex(1), 1),
+                Bytecode::StLoc(0),
+                Bytecode::MutBorrowLoc(0),
+                Bytecode::StLoc(1),
+                Bytecode::CopyLoc(1),
+                Bytecode::LdU64(0),
+                Bytecode::VecMutBorrow(SignatureIndex(1)),
+                Bytecode::StLoc(2),
+                Bytecode::MoveLoc(1),
+                Bytecode::LdU64(0),
+                Bytecode::VecImmBorrow(SignatureIndex(1)),
+                Bytecode::StLoc(3),
+                Bytecode::MoveLoc(3),
+                Bytecode::Pop,
+                Bytecode::MoveLoc(2),
+                Bytecode::Pop,
+                Bytecode::Ret,
+            ],
+        }),
+    });
+
+    let err = move_bytecode_verifier::verify_module(&m).unwrap_err();
+    assert_eq!(
+        err.major_status(),
+        StatusCode::VEC_BORROW_ELEMENT_EXISTS_MUTABLE_BORROW_ERROR
+    );
+}

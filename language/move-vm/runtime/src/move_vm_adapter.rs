@@ -1,7 +1,6 @@
 // Copyright (c) The Starcoin Core Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::loader::Function;
 use crate::session::{LoadedFunctionInstantiation, SerializedReturnValues, Session};
 use move_binary_format::errors::*;
 use move_binary_format::{
@@ -20,7 +19,6 @@ use move_vm_types::gas::GasMeter;
 use move_vm_types::loaded_data::runtime_types::Type;
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use tracing::warn;
 
 /// Publish module bundle options
@@ -33,6 +31,52 @@ pub struct PublishModuleBundleOption {
 }
 
 /// A adapter for wrap MoveVM Session
+fn type_contains_signer(
+    loader: &crate::loader::Loader,
+    ty: &Type,
+    visited: &mut BTreeSet<move_vm_types::loaded_data::runtime_types::CachedStructIndex>,
+) -> bool {
+    match ty {
+        Type::Signer => true,
+        Type::Reference(inner) | Type::MutableReference(inner) => {
+            type_contains_signer(loader, inner, visited)
+        }
+        Type::Vector(inner) => type_contains_signer(loader, inner, visited),
+        Type::Struct(idx) => {
+            if visited.insert(*idx) {
+                loader
+                    .get_struct_type(*idx)
+                    .map(|s| {
+                        s.fields
+                            .iter()
+                            .any(|f| type_contains_signer(loader, f, visited))
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        }
+        Type::StructInstantiation(idx, ty_args) => {
+            ty_args
+                .iter()
+                .any(|t| type_contains_signer(loader, t, visited))
+                || (if visited.insert(*idx) {
+                    loader
+                        .get_struct_type(*idx)
+                        .map(|s| {
+                            s.fields
+                                .iter()
+                                .any(|f| type_contains_signer(loader, f, visited))
+                        })
+                        .unwrap_or(false)
+                } else {
+                    false
+                })
+        }
+        _ => false,
+    }
+}
+
 pub struct SessionAdapter<'r, 'l, R> {
     pub(crate) session: Session<'r, 'l, R>,
 }
@@ -76,14 +120,16 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
         gas_meter: &mut impl GasMeter,
         sender: AccountAddress,
     ) -> VMResult<SerializedReturnValues> {
-        let (_, func, _) = self.session.runtime.loader.load_function(
+        let (_, _, loaded) = self.session.runtime.loader.load_function(
             module,
             function_name,
             &ty_args,
             &self.session.data_cache,
         )?;
         let final_args = Self::check_and_rearrange_args_by_signer_position(
-            func,
+            &self.session.runtime.loader,
+            &loaded.parameters,
+            &loaded.type_arguments,
             args.into_iter().map(|b| b.borrow().to_vec()).collect(),
             sender,
         )?;
@@ -101,14 +147,16 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
         gas_meter: &mut impl GasMeter,
         sender: AccountAddress,
     ) -> VMResult<SerializedReturnValues> {
-        let (_, func, _) = self.session.runtime.loader.load_function(
+        let (_, _, loaded) = self.session.runtime.loader.load_function(
             module,
             function_name,
             &ty_args,
             &self.session.data_cache,
         )?;
         let final_args = Self::check_and_rearrange_args_by_signer_position(
-            func,
+            &self.session.runtime.loader,
+            &loaded.parameters,
+            &loaded.type_arguments,
             args.into_iter().map(|b| b.borrow().to_vec()).collect(),
             sender,
         )?;
@@ -130,13 +178,15 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
         gas_meter: &mut impl GasMeter,
         sender: AccountAddress,
     ) -> VMResult<SerializedReturnValues> {
-        let (main, _) = self.session.runtime.loader.load_script(
+        let (_, loaded) = self.session.runtime.loader.load_script(
             script.borrow(),
             &ty_args,
             &self.session.data_cache,
         )?;
         let final_args = Self::check_and_rearrange_args_by_signer_position(
-            main,
+            &self.session.runtime.loader,
+            &loaded.parameters,
+            &loaded.type_arguments,
             args.into_iter().map(|b| b.borrow().to_vec()).collect(),
             sender,
         )?;
@@ -145,29 +195,33 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
     }
 
     fn check_and_rearrange_args_by_signer_position(
-        func: Arc<Function>,
+        loader: &crate::loader::Loader,
+        param_types: &[Type],
+        type_arguments: &[Type],
         args: Vec<Vec<u8>>,
         sender: AccountAddress,
     ) -> VMResult<Vec<Vec<u8>>> {
-        let has_signer = func
-            .parameter_types()
-            .iter()
-            .position(|i| matches!(i, &Type::Signer))
-            .map(|pos| {
-                if pos != 0 {
-                    Err(
+        let mut has_signer = false;
+        let mut visited = BTreeSet::new();
+        for (pos, raw_ty) in param_types.iter().enumerate() {
+            let ty = raw_ty
+                .subst(type_arguments)
+                .map_err(|e| e.finish(Location::Undefined))?;
+            if type_contains_signer(loader, &ty, &mut visited) {
+                if pos != 0 || !matches!(raw_ty, Type::Signer) {
+                    return Err(
                         PartialVMError::new(StatusCode::NUMBER_OF_SIGNER_ARGUMENTS_MISMATCH)
                             .with_message(format!(
-                                "Expected signer arg is this first arg, but got it at {}",
+                                "Expected at most one signer arg as the first arg, but got {:?} at {}",
+                                ty,
                                 pos + 1
                             ))
                             .finish(Location::Undefined),
-                    )
-                } else {
-                    Ok(true)
+                    );
                 }
-            })
-            .unwrap_or(Ok(false))?;
+                has_signer = true;
+            }
+        }
 
         if has_signer {
             let signer = MoveValue::Signer(sender);
@@ -315,9 +369,9 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
     ) -> VMResult<()> {
         //load the script, perform verification
         let (
-            main,
+            _main,
             LoadedFunctionInstantiation {
-                type_arguments: _,
+                type_arguments,
                 parameters,
                 return_,
             },
@@ -329,7 +383,7 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
 
         Self::check_script_return(return_)?;
 
-        self.check_script_signer_and_build_args(main, parameters, args, sender)?;
+        self.check_script_signer_and_build_args(parameters, type_arguments, args, sender)?;
 
         Ok(())
     }
@@ -344,9 +398,9 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
     ) -> VMResult<()> {
         let (
             _module,
-            func,
+            _func,
             LoadedFunctionInstantiation {
-                type_arguments: _,
+                type_arguments,
                 parameters,
                 return_,
             },
@@ -359,7 +413,7 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
 
         Self::check_script_return(return_)?;
 
-        self.check_script_signer_and_build_args(func, parameters, args, sender)?;
+        self.check_script_signer_and_build_args(parameters, type_arguments, args, sender)?;
 
         Ok(())
     }
@@ -380,16 +434,27 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
 
     fn check_script_signer_and_build_args(
         &self,
-        func: Arc<Function>,
         arg_tys: Vec<Type>,
+        type_arguments: Vec<Type>,
         args: Vec<Vec<u8>>,
         sender: AccountAddress,
     ) -> VMResult<()> {
-        let final_args = Self::check_and_rearrange_args_by_signer_position(func, args, sender)?;
+        let final_args = Self::check_and_rearrange_args_by_signer_position(
+            &self.session.runtime.loader,
+            &arg_tys,
+            &type_arguments,
+            args,
+            sender,
+        )?;
+        let substituted_arg_tys = arg_tys
+            .into_iter()
+            .map(|ty| ty.subst(&type_arguments))
+            .collect::<PartialVMResult<Vec<_>>>()
+            .map_err(|err| err.finish(Location::Undefined))?;
         let (_, _) = self
             .session
             .runtime
-            .deserialize_args(arg_tys, final_args)
+            .deserialize_args(substituted_arg_tys, final_args)
             .map_err(|err| err.finish(Location::Undefined))?;
 
         Ok(())
