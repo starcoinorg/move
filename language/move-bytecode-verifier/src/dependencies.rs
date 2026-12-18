@@ -135,8 +135,10 @@ impl<'a, 'b> Context<'a, 'b> {
                 .resolver
                 .module_id_for_handle(context.resolver.module_handle_at(function_handle.module));
             let function_name = context.resolver.identifier_at(function_handle.name);
-            let dep_file_format_version =
-                context.dependency_map.get(&dep_module_id).unwrap().version;
+            let dep_file_format_version = match context.dependency_map.get(&dep_module_id) {
+                Some(dep) => dep.version,
+                None => continue,
+            };
             let dep_function = (dep_module_id, function_name.to_owned());
             let (visibility, is_entry) = match dependency_visibilities.get(&dep_function) {
                 // The visibility does not need to be set here. If the function does not

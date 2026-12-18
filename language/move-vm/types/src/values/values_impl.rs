@@ -2000,7 +2000,12 @@ impl VectorRef {
             Container::VecBool(r) => r.borrow().len(),
             Container::VecAddress(r) => r.borrow().len(),
             Container::Vec(r) => r.borrow().len(),
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("vector operation called on non-vector container".to_owned()))
+            }
         };
         Ok(Value::u64(len as u64))
     }
@@ -2019,7 +2024,12 @@ impl VectorRef {
             Container::VecBool(r) => r.borrow_mut().push(e.value_as()?),
             Container::VecAddress(r) => r.borrow_mut().push(e.value_as()?),
             Container::Vec(r) => r.borrow_mut().push(e.0),
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("vector operation called on non-vector container".to_owned()))
+            }
         }
 
         self.0.mark_dirty();
@@ -2093,7 +2103,12 @@ impl VectorRef {
                 Some(x) => Value(x),
                 None => err_pop_empty_vec!(),
             },
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("vector operation called on non-vector container".to_owned()))
+            }
         };
 
         self.0.mark_dirty();
@@ -2125,7 +2140,12 @@ impl VectorRef {
             Container::VecBool(r) => swap!(r),
             Container::VecAddress(r) => swap!(r),
             Container::Vec(r) => swap!(r),
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("vector operation called on non-vector container".to_owned()))
+            }
         }
 
         self.0.mark_dirty();
@@ -2140,8 +2160,11 @@ impl VectorRef {
         let c = self.0.container();
         check_elem_layout(type_param, c)?;
 
-        // len must be >0
         let len = c.len();
+        if idx >= len {
+            return Err(PartialVMError::new(StatusCode::VECTOR_OPERATION_ERROR)
+                .with_sub_status(INDEX_OUT_OF_BOUNDS));
+        }
         let ret = match c {
             Container::VecU8(r) => Value::u8(r.borrow_mut().remove(idx)),
             Container::VecU64(r) => Value::u64(r.borrow_mut().remove(idx)),
@@ -2153,7 +2176,12 @@ impl VectorRef {
             Container::VecU256(r) => Value::u256(r.borrow_mut().remove(idx)),
             Container::Vec(r) => Value(r.borrow_mut().remove(idx)),
 
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("vector operation called on non-vector container".to_owned()))
+            }
         };
         self.0.mark_dirty();
         // cost with memory
@@ -2184,7 +2212,12 @@ impl VectorRef {
                 reverse!(r)
             }
 
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("vector operation called on non-vector container".to_owned()))
+            }
         }
         self.0.mark_dirty();
 
@@ -2252,10 +2285,14 @@ impl VectorRef {
         offset: usize,
         length: usize,
     ) -> Result<Vec<T>, PartialVMError> {
-        match r.borrow().get(offset..offset + length) {
+        let end = offset.checked_add(length).ok_or_else(|| {
+            PartialVMError::new(StatusCode::VECTOR_OPERATION_ERROR)
+                .with_sub_status(VEC_UNPACK_PARITY_MISMATCH)
+        })?;
+        match r.borrow().get(offset..end) {
             Some(v) => Ok(v.to_vec()),
             None => Err(PartialVMError::new(StatusCode::VECTOR_OPERATION_ERROR)
-                .with_sub_status(VEC_UNPACK_PARITY_MISMATCH))
+                .with_sub_status(VEC_UNPACK_PARITY_MISMATCH)),
         }
     }
 
@@ -2269,14 +2306,26 @@ impl VectorRef {
         let c = self.0.container();
         check_elem_layout(type_param, &c)?;
         let container = match c {
+            Container::VecBool(r) => Value::vector_bool(self.get_vector_value(r, offset, length)?),
             Container::VecU8(r) => Value::vector_u8(self.get_vector_value(r, offset, length)?),
+            Container::VecU16(r) => Value::vector_u16(self.get_vector_value(r, offset, length)?),
             Container::VecU32(r) => Value::vector_u32(self.get_vector_value(r, offset, length)?),
             Container::VecU64(r) => Value::vector_u64(self.get_vector_value(r, offset, length)?),
             Container::VecU128(r) => Value::vector_u128(self.get_vector_value(r, offset, length)?),
             Container::VecU256(r) => Value::vector_u256(self.get_vector_value(r, offset, length)?),
-            Container::VecAddress(r) => Value::vector_address(self.get_vector_value(r, offset, length)?),
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
-            _ => unreachable!(),
+            Container::VecAddress(r) => {
+                Value::vector_address(self.get_vector_value(r, offset, length)?)
+            }
+            Container::Vec(_) => {
+                return Err(PartialVMError::new(StatusCode::VECTOR_OPERATION_ERROR)
+                    .with_sub_status(VEC_UNPACK_PARITY_MISMATCH))
+            }
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("spawn_from called on non-vector container".to_owned()))
+            }
         };
 
         *memory_cost = c.legacy_size();
@@ -2393,7 +2442,12 @@ impl Vector {
                 .map(Value::address)
                 .collect(),
             Container::Vec(r) => take_unique_ownership(r)?.into_iter().map(Value).collect(),
-            Container::Locals(_) | Container::Struct(_) => unreachable!(),
+            Container::Locals(_) | Container::Struct(_) => {
+                return Err(PartialVMError::new(
+                    StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                )
+                .with_message("vector operation called on non-vector container".to_owned()))
+            }
         };
         if expected_num as usize == elements.len() {
             Ok(elements)
@@ -2731,8 +2785,13 @@ impl GlobalValue {
 *
 **************************************************************************************/
 
-impl Display for ValueImpl {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+const MAX_DISPLAY_DEPTH: usize = 128;
+
+impl ValueImpl {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
+        }
         match self {
             Self::Invalid => write!(f, "Invalid"),
 
@@ -2745,11 +2804,17 @@ impl Display for ValueImpl {
             Self::Bool(x) => write!(f, "{}", x),
             Self::Address(addr) => write!(f, "Address({})", addr.short_str_lossless()),
 
-            Self::Container(r) => write!(f, "{}", r),
+            Self::Container(r) => r.fmt_with_depth(f, depth + 1),
 
-            Self::ContainerRef(r) => write!(f, "{}", r),
-            Self::IndexedRef(r) => write!(f, "{}", r),
+            Self::ContainerRef(r) => r.fmt_with_depth(f, depth + 1),
+            Self::IndexedRef(r) => r.fmt_with_depth(f, depth + 1),
         }
+    }
+}
+
+impl Display for ValueImpl {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_with_depth(f, 0)
     }
 }
 
@@ -2769,32 +2834,76 @@ where
     write!(f, "]")
 }
 
+fn display_list_of_values<'a, I>(
+    items: I,
+    f: &mut fmt::Formatter,
+    depth: usize,
+) -> fmt::Result
+where
+    I: IntoIterator<Item = &'a ValueImpl>,
+{
+    write!(f, "[")?;
+    let mut items = items.into_iter();
+    if let Some(x) = items.next() {
+        x.fmt_with_depth(f, depth)?;
+        for x in items {
+            write!(f, ", ")?;
+            x.fmt_with_depth(f, depth)?;
+        }
+    }
+    write!(f, "]")
+}
+
+impl ContainerRef {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
+        }
+        match self {
+            Self::Local(c) => {
+                write!(f, "({}, ", c.rc_count())?;
+                c.fmt_with_depth(f, depth + 1)?;
+                write!(f, ")")
+            }
+            Self::Global { status, container } => {
+                write!(f, "({:?}, {}, ", &status.borrow(), container.rc_count())?;
+                container.fmt_with_depth(f, depth + 1)?;
+                write!(f, ")")
+            }
+        }
+    }
+}
+
 impl Display for ContainerRef {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Local(c) => write!(f, "({}, {})", c.rc_count(), c),
-            Self::Global { status, container } => write!(
-                f,
-                "({:?}, {}, {})",
-                &status.borrow(),
-                container.rc_count(),
-                container
-            ),
+        self.fmt_with_depth(f, 0)
+    }
+}
+
+impl IndexedRef {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
         }
+        self.container_ref.fmt_with_depth(f, depth + 1)?;
+        write!(f, "<{}>", self.idx)
     }
 }
 
 impl Display for IndexedRef {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}<{}>", self.container_ref, self.idx)
+        self.fmt_with_depth(f, 0)
     }
 }
 
-impl Display for Container {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl Container {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
+        }
         match self {
             Self::Locals(r) | Self::Vec(r) | Self::Struct(r) => {
-                display_list_of_items(r.borrow().iter(), f)
+                display_list_of_values(r.borrow().iter(), f, depth + 1)
             }
             Self::VecU8(r) => display_list_of_items(r.borrow().iter(), f),
             Self::VecU16(r) => display_list_of_items(r.borrow().iter(), f),
@@ -2805,6 +2914,12 @@ impl Display for Container {
             Self::VecBool(r) => display_list_of_items(r.borrow().iter(), f),
             Self::VecAddress(r) => display_list_of_items(r.borrow().iter(), f),
         }
+    }
+}
+
+impl Display for Container {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.fmt_with_depth(f, 0)
     }
 }
 
@@ -3792,5 +3907,69 @@ impl ValueImpl {
 impl Value {
     pub fn as_move_value(&self, layout: &MoveTypeLayout) -> MoveValue {
         self.0.as_move_value(layout)
+    }
+}
+
+#[cfg(test)]
+mod security_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_vector_spawn_from_all_types_and_overflow() {
+        let mut cost = AbstractMemorySize::new(0);
+
+        // VecBool should succeed instead of hitting unreachable!()
+        let v_bool = Container::VecBool(Rc::new(RefCell::new(vec![true, false, true])));
+        let r_bool = VectorRef(ContainerRef::Local(v_bool));
+        let spawned = r_bool
+            .spawn_from(&mut cost, 1, 2, &Type::Bool)
+            .expect("spawn_from VecBool should succeed");
+        assert!(spawned.equals(&Value::vector_bool(vec![false, true])).unwrap());
+
+        // VecU16 should succeed instead of hitting unreachable!()
+        let v_u16 = Container::VecU16(Rc::new(RefCell::new(vec![1u16, 2, 3])));
+        let r_u16 = VectorRef(ContainerRef::Local(v_u16));
+        let spawned_u16 = r_u16
+            .spawn_from(&mut cost, 0, 2, &Type::U16)
+            .expect("spawn_from VecU16 should succeed");
+        assert!(spawned_u16.equals(&Value::vector_u16(vec![1u16, 2])).unwrap());
+
+        // Overflowing offset + length must return VECTOR_OPERATION_ERROR without panic
+        let err = r_u16
+            .spawn_from(&mut cost, usize::MAX, 1, &Type::U16)
+            .unwrap_err();
+        assert_eq!(err.major_status(), StatusCode::VECTOR_OPERATION_ERROR);
+
+        // Container::Vec (e.g. vector<vector<u8>>) must return VECTOR_OPERATION_ERROR, not panic
+        let v_nested = Container::Vec(Rc::new(RefCell::new(vec![])));
+        let r_nested = VectorRef(ContainerRef::Local(v_nested));
+        let err_nested = r_nested
+            .spawn_from(
+                &mut cost,
+                0,
+                0,
+                &Type::Vector(std::sync::Arc::new(Type::U8)),
+            )
+            .unwrap_err();
+        assert_eq!(err_nested.major_status(), StatusCode::VECTOR_OPERATION_ERROR);
+    }
+
+    #[test]
+    fn test_vector_remove_oob_no_panic() {
+        let mut cost = 0u64;
+        let v = Container::VecU8(Rc::new(RefCell::new(vec![])));
+        let r = VectorRef(ContainerRef::Local(v));
+        let err = r.remove(&mut cost, 0, &Type::U8).unwrap_err();
+        assert_eq!(err.major_status(), StatusCode::VECTOR_OPERATION_ERROR);
+    }
+
+    #[test]
+    fn test_display_depth_cap() {
+        let mut val = ValueImpl::U8(42);
+        for _ in 0..200 {
+            val = ValueImpl::Container(Container::Vec(Rc::new(RefCell::new(vec![val]))));
+        }
+        let formatted = format!("{}", val);
+        assert!(formatted.contains("..."));
     }
 }

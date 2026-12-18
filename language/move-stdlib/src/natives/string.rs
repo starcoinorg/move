@@ -5,8 +5,11 @@
 //! Implementation of native functions for utf8 strings.
 
 use crate::natives::helpers::make_module_natives;
-use move_binary_format::errors::PartialVMResult;
-use move_core_types::gas_algebra::{InternalGas, InternalGasPerByte, NumBytes};
+use move_binary_format::errors::{PartialVMError, PartialVMResult};
+use move_core_types::{
+    gas_algebra::{InternalGas, InternalGasPerByte, NumBytes},
+    vm_status::StatusCode,
+};
 use move_vm_runtime::native_functions::{NativeContext, NativeFunction};
 use move_vm_types::{
     loaded_data::runtime_types::Type,
@@ -82,10 +85,11 @@ fn native_is_char_boundary(
     let i = pop_arg!(args, u64);
     let s_arg = pop_arg!(args, VectorRef);
     let s_ref = s_arg.as_bytes_ref();
-    let ok = unsafe {
-        // This is safe because we guarantee the bytes to be utf8.
-        std::str::from_utf8_unchecked(s_ref.as_slice()).is_char_boundary(i as usize)
-    };
+    let s_str = std::str::from_utf8(s_ref.as_slice()).map_err(|_| {
+        PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+            .with_message("string native received invalid UTF-8".to_owned())
+    })?;
+    let ok = s_str.is_char_boundary(i as usize);
     NativeResult::map_partial_vm_result_one(gas_params.base, Ok(Value::bool(ok)))
 }
 
@@ -126,11 +130,15 @@ fn native_sub_string(
 
     let s_arg = pop_arg!(args, VectorRef);
     let s_ref = s_arg.as_bytes_ref();
-    let s_str = unsafe {
-        // This is safe because we guarantee the bytes to be utf8.
-        std::str::from_utf8_unchecked(s_ref.as_slice())
+    let s_str = std::str::from_utf8(s_ref.as_slice()).map_err(|_| {
+        PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+            .with_message("string native received invalid UTF-8".to_owned())
+    })?;
+    let sub = match s_str.get(i..j) {
+        Some(sub) => sub,
+        None => return Ok(NativeResult::err(gas_params.base, 1)),
     };
-    let v = Value::vector_u8(s_str[i..j].as_bytes().iter().cloned());
+    let v = Value::vector_u8(sub.as_bytes().iter().cloned());
 
     let cost = gas_params.base + gas_params.per_byte * NumBytes::new((j - i) as u64);
     NativeResult::map_partial_vm_result_one(cost, Ok(v))
@@ -166,10 +174,16 @@ fn native_index_of(
     debug_assert!(args.len() == 2);
     let r_arg = pop_arg!(args, VectorRef);
     let r_ref = r_arg.as_bytes_ref();
-    let r_str = unsafe { std::str::from_utf8_unchecked(r_ref.as_slice()) };
+    let r_str = std::str::from_utf8(r_ref.as_slice()).map_err(|_| {
+        PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+            .with_message("string native received invalid UTF-8".to_owned())
+    })?;
     let s_arg = pop_arg!(args, VectorRef);
     let s_ref = s_arg.as_bytes_ref();
-    let s_str = unsafe { std::str::from_utf8_unchecked(s_ref.as_slice()) };
+    let s_str = std::str::from_utf8(s_ref.as_slice()).map_err(|_| {
+        PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+            .with_message("string native received invalid UTF-8".to_owned())
+    })?;
     let pos = match s_str.find(r_str) {
         Some(size) => size,
         None => s_str.len(),

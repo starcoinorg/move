@@ -508,8 +508,13 @@ impl fmt::Display for MoveFieldLayout {
     }
 }
 
-impl fmt::Display for MoveTypeLayout {
-    fn fmt(&self, f: &mut fmt::Formatter) -> std::fmt::Result {
+const MAX_DISPLAY_DEPTH: usize = 128;
+
+impl MoveTypeLayout {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter, depth: usize) -> std::fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
+        }
         use MoveTypeLayout::*;
         match self {
             Bool => write!(f, "bool"),
@@ -520,36 +525,61 @@ impl fmt::Display for MoveTypeLayout {
             U128 => write!(f, "u128"),
             U256 => write!(f, "u256"),
             Address => write!(f, "address"),
-            Vector(typ) => write!(f, "vector<{}>", typ),
-            Struct(s) => write!(f, "{}", s),
+            Vector(typ) => {
+                write!(f, "vector<")?;
+                typ.fmt_with_depth(f, depth + 1)?;
+                write!(f, ">")
+            }
+            Struct(s) => s.fmt_with_depth(f, depth + 1),
             Signer => write!(f, "signer"),
         }
     }
 }
 
-impl fmt::Display for MoveStructLayout {
+impl fmt::Display for MoveTypeLayout {
     fn fmt(&self, f: &mut fmt::Formatter) -> std::fmt::Result {
+        self.fmt_with_depth(f, 0)
+    }
+}
+
+impl MoveStructLayout {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter, depth: usize) -> std::fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
+        }
         write!(f, "{{ ")?;
         match self {
             Self::Runtime(layouts) => {
                 for (i, l) in layouts.iter().enumerate() {
-                    write!(f, "{}: {}, ", i, l)?
+                    write!(f, "{}: ", i)?;
+                    l.fmt_with_depth(f, depth + 1)?;
+                    write!(f, ", ")?;
                 }
             }
             Self::WithFields(layouts) => {
                 for layout in layouts {
-                    write!(f, "{}, ", layout)?
+                    write!(f, "{}: ", layout.name)?;
+                    layout.layout.fmt_with_depth(f, depth + 1)?;
+                    write!(f, ", ")?;
                 }
             }
             Self::WithTypes { type_, fields } => {
                 write!(f, "Type: {}", type_)?;
                 write!(f, "Fields:")?;
                 for field in fields {
-                    write!(f, "{}, ", field)?
+                    write!(f, "{}: ", field.name)?;
+                    field.layout.fmt_with_depth(f, depth + 1)?;
+                    write!(f, ", ")?;
                 }
             }
         }
         write!(f, "}}")
+    }
+}
+
+impl fmt::Display for MoveStructLayout {
+    fn fmt(&self, f: &mut fmt::Formatter) -> std::fmt::Result {
+        self.fmt_with_depth(f, 0)
     }
 }
 
@@ -590,8 +620,11 @@ impl TryInto<StructTag> for &MoveStructLayout {
     }
 }
 
-impl fmt::Display for MoveValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl MoveValue {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
+        }
         match self {
             MoveValue::U8(u) => write!(f, "{}u8", u),
             MoveValue::U16(u) => write!(f, "{}u16", u),
@@ -603,50 +636,80 @@ impl fmt::Display for MoveValue {
             MoveValue::Bool(true) => write!(f, "true"),
             MoveValue::Address(a) => write!(f, "{}", a.to_hex_literal()),
             MoveValue::Signer(a) => write!(f, "signer({})", a.to_hex_literal()),
-            MoveValue::Vector(v) => fmt_list(f, "vector[", v, "]"),
-            MoveValue::Struct(s) => fmt::Display::fmt(s, f),
+            MoveValue::Vector(v) => {
+                write!(f, "vector[")?;
+                let mut items = v.iter();
+                if let Some(x) = items.next() {
+                    x.fmt_with_depth(f, depth + 1)?;
+                    for x in items {
+                        write!(f, ", ")?;
+                        x.fmt_with_depth(f, depth + 1)?;
+                    }
+                }
+                write!(f, "]")
+            }
+            MoveValue::Struct(s) => s.fmt_with_depth(f, depth + 1),
+        }
+    }
+}
+
+impl fmt::Display for MoveValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_depth(f, 0)
+    }
+}
+
+impl MoveStruct {
+    fn fmt_with_depth(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        if depth > MAX_DISPLAY_DEPTH {
+            return write!(f, "...");
+        }
+        match self {
+            MoveStruct::Runtime(v) => {
+                write!(f, "struct[")?;
+                let mut items = v.iter();
+                if let Some(x) = items.next() {
+                    x.fmt_with_depth(f, depth + 1)?;
+                    for x in items {
+                        write!(f, ", ")?;
+                        x.fmt_with_depth(f, depth + 1)?;
+                    }
+                }
+                write!(f, "]")
+            }
+            MoveStruct::WithFields(fields) => {
+                write!(f, "{{")?;
+                let mut items = fields.iter();
+                if let Some((field, value)) = items.next() {
+                    write!(f, "{}: ", field)?;
+                    value.fmt_with_depth(f, depth + 1)?;
+                    for (field, value) in items {
+                        write!(f, ", {}: ", field)?;
+                        value.fmt_with_depth(f, depth + 1)?;
+                    }
+                }
+                write!(f, "}}")
+            }
+            MoveStruct::WithTypes { type_, fields } => {
+                fmt::Display::fmt(type_, f)?;
+                write!(f, " {{")?;
+                let mut items = fields.iter();
+                if let Some((field, value)) = items.next() {
+                    write!(f, "{}: ", field)?;
+                    value.fmt_with_depth(f, depth + 1)?;
+                    for (field, value) in items {
+                        write!(f, ", {}: ", field)?;
+                        value.fmt_with_depth(f, depth + 1)?;
+                    }
+                }
+                write!(f, "}}")
+            }
         }
     }
 }
 
 impl fmt::Display for MoveStruct {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MoveStruct::Runtime(v) => fmt_list(f, "struct[", v, "]"),
-            MoveStruct::WithFields(fields) => {
-                fmt_list(f, "{", fields.iter().map(DisplayFieldBinding), "}")
-            }
-            MoveStruct::WithTypes { type_, fields } => {
-                fmt::Display::fmt(type_, f)?;
-                fmt_list(f, " {", fields.iter().map(DisplayFieldBinding), "}")
-            }
-        }
+        self.fmt_with_depth(f, 0)
     }
-}
-
-struct DisplayFieldBinding<'a>(&'a (Identifier, MoveValue));
-
-impl fmt::Display for DisplayFieldBinding<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let DisplayFieldBinding((field, value)) = self;
-        write!(f, "{}: {}", field, value)
-    }
-}
-
-fn fmt_list<T: fmt::Display>(
-    f: &mut fmt::Formatter<'_>,
-    begin: &str,
-    items: impl IntoIterator<Item = T>,
-    end: &str,
-) -> fmt::Result {
-    write!(f, "{}", begin)?;
-    let mut items = items.into_iter();
-    if let Some(x) = items.next() {
-        write!(f, "{}", x)?;
-        for x in items {
-            write!(f, ", {}", x)?;
-        }
-    }
-    write!(f, "{}", end)?;
-    Ok(())
 }

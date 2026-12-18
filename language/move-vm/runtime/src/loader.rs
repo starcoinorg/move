@@ -215,8 +215,12 @@ impl ModuleCache {
         let mut depth_cache = BTreeMap::new();
 
         for cached_idx in starting_idx..(starting_idx + struct_defs_len) {
-            self.calculate_depth_of_struct(CachedStructIndex(cached_idx), &mut depth_cache)
-                .map_err(|err| err.finish(Location::Undefined))?;
+            if let Err(err) =
+                self.calculate_depth_of_struct(CachedStructIndex(cached_idx), &mut depth_cache)
+            {
+                self.structs.truncate(starting_idx);
+                return Err(err.finish(Location::Undefined));
+            }
         }
         debug_assert!(depth_cache.len() == struct_defs_len);
         for (cache_idx, depth) in depth_cache {
@@ -237,10 +241,13 @@ impl ModuleCache {
         for sig in &module.signatures {
             let mut tys = vec![];
             for tok in &sig.0 {
-                tys.push(
-                    self.make_type_while_loading(module, tok)
-                        .map_err(|err: PartialVMError| err.finish(Location::Undefined))?,
-                );
+                match self.make_type_while_loading(module, tok) {
+                    Ok(ty) => tys.push(ty),
+                    Err(err) => {
+                        self.structs.truncate(starting_idx);
+                        return Err(err.finish(Location::Undefined));
+                    }
+                }
             }
             sig_cache.push(tys);
         }
@@ -498,36 +505,118 @@ impl ModuleCache {
         def_idx: CachedStructIndex,
         depth_cache: &mut BTreeMap<CachedStructIndex, DepthFormula>,
     ) -> PartialVMResult<DepthFormula> {
-        let struct_type = &self.struct_at(def_idx);
+        let mut stack = vec![(def_idx, false)];
+        let mut visiting = BTreeSet::new();
 
-        // If we've already computed this structs depth, no more work remains to be done.
-        if let Some(form) = &struct_type.depth {
+        while let Some((idx, expanded)) = stack.pop() {
+            if self.struct_at(idx).depth.is_some() || depth_cache.contains_key(&idx) {
+                if expanded {
+                    visiting.remove(&idx);
+                }
+                continue;
+            }
+
+            if !expanded {
+                if !visiting.insert(idx) {
+                    return Err(
+                        PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                            .with_message("Recursive type?".to_owned()),
+                    );
+                }
+                stack.push((idx, true));
+
+                let struct_type = self.struct_at(idx);
+                let mut ty_stack: Vec<&Type> = struct_type.fields.iter().collect();
+                while let Some(ty) = ty_stack.pop() {
+                    match ty {
+                        Type::Vector(inner) => ty_stack.push(inner),
+                        Type::Reference(inner) | Type::MutableReference(inner) => {
+                            ty_stack.push(inner)
+                        }
+                        Type::Struct(dep_idx) => {
+                            if self.struct_at(*dep_idx).depth.is_none()
+                                && !depth_cache.contains_key(dep_idx)
+                            {
+                                if visiting.contains(dep_idx) {
+                                    return Err(PartialVMError::new(
+                                        StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                                    )
+                                    .with_message("Recursive type?".to_owned()));
+                                }
+                                stack.push((*dep_idx, false));
+                            }
+                        }
+                        Type::StructInstantiation(dep_idx, ty_args) => {
+                            for arg in ty_args.iter() {
+                                ty_stack.push(arg);
+                            }
+                            if self.struct_at(*dep_idx).depth.is_none()
+                                && !depth_cache.contains_key(dep_idx)
+                            {
+                                if visiting.contains(dep_idx) {
+                                    return Err(PartialVMError::new(
+                                        StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                                    )
+                                    .with_message("Recursive type?".to_owned()));
+                                }
+                                stack.push((*dep_idx, false));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                visiting.remove(&idx);
+                let struct_type = self.struct_at(idx);
+                let formulas = struct_type
+                    .fields
+                    .iter()
+                    .map(|field_type| self.calculate_depth_of_type(field_type, depth_cache))
+                    .collect::<PartialVMResult<Vec<_>>>()?;
+                let formula = DepthFormula::normalize(formulas);
+                let prev = depth_cache.insert(idx, formula);
+                if prev.is_some() {
+                    return Err(
+                        PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                            .with_message("Recursive type?".to_owned()),
+                    );
+                }
+            }
+        }
+
+        if let Some(form) = &self.struct_at(def_idx).depth {
+            Ok(form.clone())
+        } else if let Some(form) = depth_cache.get(&def_idx) {
+            Ok(form.clone())
+        } else {
+            Err(
+                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                    .with_message("Missing struct depth after computation".to_owned()),
+            )
+        }
+    }
+
+    fn get_cached_struct_depth(
+        &self,
+        def_idx: CachedStructIndex,
+        depth_cache: &BTreeMap<CachedStructIndex, DepthFormula>,
+    ) -> PartialVMResult<DepthFormula> {
+        if let Some(form) = &self.struct_at(def_idx).depth {
             return Ok(form.clone());
         }
         if let Some(form) = depth_cache.get(&def_idx) {
             return Ok(form.clone());
         }
-
-        let formulas = struct_type
-            .fields
-            .iter()
-            .map(|field_type| self.calculate_depth_of_type(field_type, depth_cache))
-            .collect::<PartialVMResult<Vec<_>>>()?;
-        let formula = DepthFormula::normalize(formulas);
-        let prev = depth_cache.insert(def_idx, formula.clone());
-        if prev.is_some() {
-            return Err(
-                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                    .with_message("Recursive type?".to_owned()),
-            );
-        }
-        Ok(formula)
+        Err(
+            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                .with_message("Struct depth not computed".to_owned()),
+        )
     }
 
     fn calculate_depth_of_type(
         &self,
         ty: &Type,
-        depth_cache: &mut BTreeMap<CachedStructIndex, DepthFormula>,
+        depth_cache: &BTreeMap<CachedStructIndex, DepthFormula>,
     ) -> PartialVMResult<DepthFormula> {
         Ok(match ty {
             Type::Bool
@@ -551,7 +640,7 @@ impl ModuleCache {
             }
             Type::TyParam(ty_idx) => DepthFormula::type_parameter(*ty_idx),
             Type::Struct(cache_idx) => {
-                let mut struct_formula = self.calculate_depth_of_struct(*cache_idx, depth_cache)?;
+                let mut struct_formula = self.get_cached_struct_depth(*cache_idx, depth_cache)?;
                 debug_assert!(struct_formula.terms.is_empty());
                 struct_formula.scale(1);
                 struct_formula
@@ -565,7 +654,7 @@ impl ModuleCache {
                         Ok((var, self.calculate_depth_of_type(ty, depth_cache)?))
                     })
                     .collect::<PartialVMResult<BTreeMap<_, _>>>()?;
-                let struct_formula = self.calculate_depth_of_struct(*cache_idx, depth_cache)?;
+                let struct_formula = self.get_cached_struct_depth(*cache_idx, depth_cache)?;
                 let mut subst_struct_formula = struct_formula.subst(ty_arg_map)?;
                 subst_struct_formula.scale(1);
                 subst_struct_formula
@@ -2492,6 +2581,8 @@ struct StructInfo {
     annotated_struct_layout: Option<MoveStructLayout>,
     node_count: Option<u64>,
     annotated_node_count: Option<u64>,
+    max_depth: Option<u64>,
+    annotated_max_depth: Option<u64>,
 }
 
 impl StructInfo {
@@ -2502,6 +2593,8 @@ impl StructInfo {
             annotated_struct_layout: None,
             node_count: None,
             annotated_node_count: None,
+            max_depth: None,
+            annotated_max_depth: None,
         }
     }
 }
@@ -2538,7 +2631,7 @@ struct PseudoGasContext {
 
 impl PseudoGasContext {
     fn charge(&mut self, amount: u64) -> PartialVMResult<()> {
-        self.cost += amount;
+        self.cost = self.cost.saturating_add(amount);
         if self.cost > self.max_cost {
             Err(
                 PartialVMError::new(StatusCode::TYPE_TAG_LIMIT_EXCEEDED).with_message(format!(
@@ -2636,29 +2729,43 @@ impl Loader {
         ty_args: &[Type],
         count: &mut u64,
         depth: u64,
-    ) -> PartialVMResult<MoveStructLayout> {
+    ) -> PartialVMResult<(MoveStructLayout, u64)> {
         if let Some(struct_map) = self.type_cache.read().structs.get(&gidx) {
             if let Some(struct_info) = struct_map.get(ty_args) {
-                if let Some(node_count) = &struct_info.node_count {
-                    *count += *node_count
-                }
-                if let Some(layout) = &struct_info.struct_layout {
-                    return Ok(layout.clone());
+                if let (Some(layout), Some(node_count), Some(cached_depth)) = (
+                    &struct_info.struct_layout,
+                    struct_info.node_count,
+                    struct_info.max_depth,
+                ) {
+                    *count = count
+                        .checked_add(node_count)
+                        .ok_or_else(|| PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES))?;
+                    if *count > MAX_TYPE_TO_LAYOUT_NODES {
+                        return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
+                    }
+                    if depth.saturating_add(cached_depth) > VALUE_DEPTH_MAX {
+                        return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
+                    }
+                    return Ok((layout.clone(), cached_depth));
                 }
             }
         }
 
         let count_before = *count;
         let struct_type = self.module_cache.read().struct_at(gidx);
+        let mut subst_budget = MAX_TYPE_TO_LAYOUT_NODES;
         let field_tys = struct_type
             .fields
             .iter()
-            .map(|ty| ty.subst(ty_args))
+            .map(|ty| ty.subst_with_budget(ty_args, &mut subst_budget))
             .collect::<PartialVMResult<Vec<_>>>()?;
-        let field_layouts = field_tys
-            .iter()
-            .map(|ty| self.type_to_type_layout_impl(ty, count, depth + 1))
-            .collect::<PartialVMResult<Vec<_>>>()?;
+        let mut max_rel_depth = 0u64;
+        let mut field_layouts = Vec::with_capacity(field_tys.len());
+        for ty in &field_tys {
+            let (l, child_rel_depth) = self.type_to_type_layout_impl(ty, count, depth + 1)?;
+            max_rel_depth = max_rel_depth.max(1u64.saturating_add(child_rel_depth));
+            field_layouts.push(l);
+        }
         let field_node_count = *count - count_before;
 
         let struct_layout = MoveStructLayout::new(field_layouts);
@@ -2672,8 +2779,9 @@ impl Loader {
             .or_insert_with(StructInfo::new);
         info.struct_layout = Some(struct_layout.clone());
         info.node_count = Some(field_node_count);
+        info.max_depth = Some(max_rel_depth);
 
-        Ok(struct_layout)
+        Ok((struct_layout, max_rel_depth))
     }
 
     fn type_to_type_layout_impl(
@@ -2681,8 +2789,8 @@ impl Loader {
         ty: &Type,
         count: &mut u64,
         depth: u64,
-    ) -> PartialVMResult<MoveTypeLayout> {
-        if *count > MAX_TYPE_TO_LAYOUT_NODES {
+    ) -> PartialVMResult<(MoveTypeLayout, u64)> {
+        if *count >= MAX_TYPE_TO_LAYOUT_NODES {
             return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
         }
         if depth > VALUE_DEPTH_MAX {
@@ -2691,57 +2799,55 @@ impl Loader {
         Ok(match ty {
             Type::Bool => {
                 *count += 1;
-                MoveTypeLayout::Bool
+                (MoveTypeLayout::Bool, 0)
             }
             Type::U8 => {
                 *count += 1;
-                MoveTypeLayout::U8
+                (MoveTypeLayout::U8, 0)
             }
             Type::U16 => {
                 *count += 1;
-                MoveTypeLayout::U16
+                (MoveTypeLayout::U16, 0)
             }
             Type::U32 => {
                 *count += 1;
-                MoveTypeLayout::U32
+                (MoveTypeLayout::U32, 0)
             }
             Type::U64 => {
                 *count += 1;
-                MoveTypeLayout::U64
+                (MoveTypeLayout::U64, 0)
             }
             Type::U128 => {
                 *count += 1;
-                MoveTypeLayout::U128
+                (MoveTypeLayout::U128, 0)
             }
             Type::U256 => {
                 *count += 1;
-                MoveTypeLayout::U256
+                (MoveTypeLayout::U256, 0)
             }
             Type::Address => {
                 *count += 1;
-                MoveTypeLayout::Address
+                (MoveTypeLayout::Address, 0)
             }
             Type::Signer => {
                 *count += 1;
-                MoveTypeLayout::Signer
+                (MoveTypeLayout::Signer, 0)
             }
             Type::Vector(ty) => {
                 *count += 1;
-                MoveTypeLayout::Vector(Box::new(self.type_to_type_layout_impl(
-                    ty,
-                    count,
-                    depth + 1,
-                )?))
+                let (inner, child_depth) = self.type_to_type_layout_impl(ty, count, depth + 1)?;
+                (MoveTypeLayout::Vector(Box::new(inner)), 1u64.saturating_add(child_depth))
             }
             Type::Struct(gidx) => {
                 *count += 1;
-                MoveTypeLayout::Struct(self.struct_gidx_to_type_layout(*gidx, &[], count, depth)?)
+                let (s, rel_depth) = self.struct_gidx_to_type_layout(*gidx, &[], count, depth)?;
+                (MoveTypeLayout::Struct(s), rel_depth)
             }
             Type::StructInstantiation(gidx, ty_args) => {
                 *count += 1;
-                MoveTypeLayout::Struct(
-                    self.struct_gidx_to_type_layout(*gidx, ty_args, count, depth)?,
-                )
+                let (s, rel_depth) =
+                    self.struct_gidx_to_type_layout(*gidx, ty_args, count, depth)?;
+                (MoveTypeLayout::Struct(s), rel_depth)
             }
             Type::Reference(_) | Type::MutableReference(_) | Type::TyParam(_) => {
                 return Err(
@@ -2758,14 +2864,24 @@ impl Loader {
         ty_args: &[Type],
         count: &mut u64,
         depth: u64,
-    ) -> PartialVMResult<MoveStructLayout> {
+    ) -> PartialVMResult<(MoveStructLayout, u64)> {
         if let Some(struct_map) = self.type_cache.read().structs.get(&gidx) {
             if let Some(struct_info) = struct_map.get(ty_args) {
-                if let Some(annotated_node_count) = &struct_info.annotated_node_count {
-                    *count += *annotated_node_count
-                }
-                if let Some(layout) = &struct_info.annotated_struct_layout {
-                    return Ok(layout.clone());
+                if let (Some(layout), Some(annotated_node_count), Some(cached_depth)) = (
+                    &struct_info.annotated_struct_layout,
+                    struct_info.annotated_node_count,
+                    struct_info.annotated_max_depth,
+                ) {
+                    *count = count
+                        .checked_add(annotated_node_count)
+                        .ok_or_else(|| PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES))?;
+                    if *count > MAX_TYPE_TO_LAYOUT_NODES {
+                        return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
+                    }
+                    if depth.saturating_add(cached_depth) > VALUE_DEPTH_MAX {
+                        return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
+                    }
+                    return Ok((layout.clone(), cached_depth));
                 }
             }
         }
@@ -2787,16 +2903,16 @@ impl Loader {
             cost_per_byte: self.vm_config.type_byte_cost,
         };
         let struct_tag = self.struct_gidx_to_type_tag(gidx, ty_args, &mut gas_context)?;
-        let field_layouts = struct_type
-            .field_names
-            .iter()
-            .zip(&struct_type.fields)
-            .map(|(n, ty)| {
-                let ty = ty.subst(ty_args)?;
-                let l = self.type_to_fully_annotated_layout_impl(&ty, count, depth + 1)?;
-                Ok(MoveFieldLayout::new(n.clone(), l))
-            })
-            .collect::<PartialVMResult<Vec<_>>>()?;
+        let mut subst_budget = MAX_TYPE_TO_LAYOUT_NODES;
+        let mut max_rel_depth = 0u64;
+        let mut field_layouts = Vec::with_capacity(struct_type.fields.len());
+        for (n, ty) in struct_type.field_names.iter().zip(&struct_type.fields) {
+            let ty = ty.subst_with_budget(ty_args, &mut subst_budget)?;
+            let (l, child_rel_depth) =
+                self.type_to_fully_annotated_layout_impl(&ty, count, depth + 1)?;
+            max_rel_depth = max_rel_depth.max(1u64.saturating_add(child_rel_depth));
+            field_layouts.push(MoveFieldLayout::new(n.clone(), l));
+        }
         let struct_layout = MoveStructLayout::with_types(struct_tag, field_layouts);
         let field_node_count = *count - count_before;
 
@@ -2809,8 +2925,9 @@ impl Loader {
             .or_insert_with(StructInfo::new);
         info.annotated_struct_layout = Some(struct_layout.clone());
         info.annotated_node_count = Some(field_node_count);
+        info.annotated_max_depth = Some(max_rel_depth);
 
-        Ok(struct_layout)
+        Ok((struct_layout, max_rel_depth))
     }
 
     fn type_to_fully_annotated_layout_impl(
@@ -2818,32 +2935,71 @@ impl Loader {
         ty: &Type,
         count: &mut u64,
         depth: u64,
-    ) -> PartialVMResult<MoveTypeLayout> {
-        if *count > MAX_TYPE_TO_LAYOUT_NODES {
+    ) -> PartialVMResult<(MoveTypeLayout, u64)> {
+        if *count >= MAX_TYPE_TO_LAYOUT_NODES {
             return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
         }
         if depth > VALUE_DEPTH_MAX {
             return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
         }
         Ok(match ty {
-            Type::Bool => MoveTypeLayout::Bool,
-            Type::U8 => MoveTypeLayout::U8,
-            Type::U16 => MoveTypeLayout::U16,
-            Type::U32 => MoveTypeLayout::U32,
-            Type::U64 => MoveTypeLayout::U64,
-            Type::U128 => MoveTypeLayout::U128,
-            Type::U256 => MoveTypeLayout::U256,
-            Type::Address => MoveTypeLayout::Address,
-            Type::Signer => MoveTypeLayout::Signer,
-            Type::Vector(ty) => MoveTypeLayout::Vector(Box::new(
-                self.type_to_fully_annotated_layout_impl(ty, count, depth + 1)?,
-            )),
-            Type::Struct(gidx) => MoveTypeLayout::Struct(
-                self.struct_gidx_to_fully_annotated_layout(*gidx, &[], count, depth)?,
-            ),
-            Type::StructInstantiation(gidx, ty_args) => MoveTypeLayout::Struct(
-                self.struct_gidx_to_fully_annotated_layout(*gidx, ty_args, count, depth)?,
-            ),
+            Type::Bool => {
+                *count += 1;
+                (MoveTypeLayout::Bool, 0)
+            }
+            Type::U8 => {
+                *count += 1;
+                (MoveTypeLayout::U8, 0)
+            }
+            Type::U16 => {
+                *count += 1;
+                (MoveTypeLayout::U16, 0)
+            }
+            Type::U32 => {
+                *count += 1;
+                (MoveTypeLayout::U32, 0)
+            }
+            Type::U64 => {
+                *count += 1;
+                (MoveTypeLayout::U64, 0)
+            }
+            Type::U128 => {
+                *count += 1;
+                (MoveTypeLayout::U128, 0)
+            }
+            Type::U256 => {
+                *count += 1;
+                (MoveTypeLayout::U256, 0)
+            }
+            Type::Address => {
+                *count += 1;
+                (MoveTypeLayout::Address, 0)
+            }
+            Type::Signer => {
+                *count += 1;
+                (MoveTypeLayout::Signer, 0)
+            }
+            Type::Vector(ty) => {
+                *count += 1;
+                let (inner, child_depth) =
+                    self.type_to_fully_annotated_layout_impl(ty, count, depth + 1)?;
+                (
+                    MoveTypeLayout::Vector(Box::new(inner)),
+                    1u64.saturating_add(child_depth),
+                )
+            }
+            Type::Struct(gidx) => {
+                *count += 1;
+                let (s, rel_depth) =
+                    self.struct_gidx_to_fully_annotated_layout(*gidx, &[], count, depth)?;
+                (MoveTypeLayout::Struct(s), rel_depth)
+            }
+            Type::StructInstantiation(gidx, ty_args) => {
+                *count += 1;
+                let (s, rel_depth) =
+                    self.struct_gidx_to_fully_annotated_layout(*gidx, ty_args, count, depth)?;
+                (MoveTypeLayout::Struct(s), rel_depth)
+            }
             Type::Reference(_) | Type::MutableReference(_) | Type::TyParam(_) => {
                 return Err(
                     PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
@@ -2866,6 +3022,7 @@ impl Loader {
     pub(crate) fn type_to_type_layout(&self, ty: &Type) -> PartialVMResult<MoveTypeLayout> {
         let mut count = 0;
         self.type_to_type_layout_impl(ty, &mut count, 1)
+            .map(|(layout, _)| layout)
     }
 
     pub(crate) fn type_to_fully_annotated_layout(
@@ -2874,6 +3031,7 @@ impl Loader {
     ) -> PartialVMResult<MoveTypeLayout> {
         let mut count = 0;
         self.type_to_fully_annotated_layout_impl(ty, &mut count, 1)
+            .map(|(layout, _)| layout)
     }
 }
 

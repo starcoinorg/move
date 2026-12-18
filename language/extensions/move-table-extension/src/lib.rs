@@ -601,7 +601,12 @@ fn native_destroy_empty_box(
     // TODO: Can the following line be removed?
     table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
-    assert!(table_data.removed_tables.insert(handle));
+    if !table_data.removed_tables.insert(handle) {
+        return Err(
+            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                .with_message(format!("duplicate removal of table handle {:?}", handle)),
+        );
+    }
 
     Ok(NativeResult::ok(gas_params.base, smallvec![]))
 }

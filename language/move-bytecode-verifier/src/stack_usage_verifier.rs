@@ -58,8 +58,11 @@ impl<'a> StackUsageVerifier<'a> {
         for i in block_start..=cfg.block_end(block_id) {
             let (num_pops, num_pushes) = self.instruction_effect(&code[i as usize])?;
             if let Some(new_pushes) = u64::checked_add(overall_push, num_pushes) {
-                overall_push = new_pushes
-            };
+                overall_push = new_pushes;
+            } else {
+                return Err(PartialVMError::new(StatusCode::VALUE_STACK_PUSH_OVERFLOW)
+                    .at_code_offset(self.current_function(), block_start));
+            }
 
             // Check that the accumulated pushes does not exceed a pre-defined max size
             if let Some(max_push_size) = config.max_push_size {

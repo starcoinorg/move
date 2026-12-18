@@ -329,7 +329,10 @@ impl VMRuntime {
     ) -> VMResult<SerializedReturnValues> {
         let arg_types = param_types
             .into_iter()
-            .map(|ty| ty.subst(&ty_args))
+            .map(|ty| {
+                let mut arg_subst_budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
+                ty.subst_with_budget(&ty_args, &mut arg_subst_budget)
+            })
             .collect::<PartialVMResult<Vec<_>>>()
             .map_err(|err| err.finish(Location::Undefined))?;
         let mut_ref_args = arg_types
@@ -345,7 +348,10 @@ impl VMRuntime {
             .map_err(|e| e.finish(Location::Undefined))?;
         let return_types = return_types
             .into_iter()
-            .map(|ty| ty.subst(&ty_args))
+            .map(|ty| {
+                let mut ret_subst_budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
+                ty.subst_with_budget(&ty_args, &mut ret_subst_budget)
+            })
             .collect::<PartialVMResult<Vec<_>>>()
             .map_err(|err| err.finish(Location::Undefined))?;
 

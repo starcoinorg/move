@@ -280,7 +280,11 @@ impl Interpreter {
             if self.paranoid_type_checks {
                 let ty = self.operand_stack.pop_ty()?;
                 if is_generic {
-                    ty.check_eq(&func.local_types()[arg_count - i - 1].subst(&ty_args)?)?;
+                    let mut budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
+                    ty.check_eq(
+                        &func.local_types()[arg_count - i - 1]
+                            .subst_with_budget(&ty_args, &mut budget)?,
+                    )?;
                 } else {
                     // Directly check against the expected type to save a clone here.
                     ty.check_eq(&func.local_types()[arg_count - i - 1])?;
@@ -303,10 +307,11 @@ impl Interpreter {
             if ty_args.is_empty() {
                 function.local_types().to_vec()
             } else {
+                let mut budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
                 function
                     .local_types()
                     .iter()
-                    .map(|ty| ty.subst(&ty_args))
+                    .map(|ty| ty.subst_with_budget(&ty_args, &mut budget))
                     .collect::<PartialVMResult<Vec<_>>>()?
             }
         } else {
@@ -369,9 +374,10 @@ impl Interpreter {
         }
 
         if self.paranoid_type_checks {
+            let mut budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
             for i in 0..expected_args {
-                let expected_ty =
-                    function.parameter_types()[expected_args - i - 1].subst(&ty_args)?;
+                let expected_ty = function.parameter_types()[expected_args - i - 1]
+                    .subst_with_budget(&ty_args, &mut budget)?;
                 let ty = self.operand_stack.pop_ty()?;
                 ty.check_eq(&expected_ty)?;
             }
@@ -440,8 +446,10 @@ impl Interpreter {
         }
 
         if self.paranoid_type_checks {
+            let mut budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
             for ty in function.return_types() {
-                self.operand_stack.push_ty(ty.subst(&ty_args)?)?;
+                self.operand_stack
+                    .push_ty(ty.subst_with_budget(&ty_args, &mut budget)?)?;
             }
         }
         Ok(())

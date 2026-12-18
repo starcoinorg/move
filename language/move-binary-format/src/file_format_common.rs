@@ -73,7 +73,7 @@ pub const FIELD_COUNT_MAX: u64 = 255;
 pub const FIELD_OFFSET_MAX: u64 = 255;
 
 pub const TYPE_PARAMETER_COUNT_MAX: u64 = 255;
-pub const TYPE_PARAMETER_INDEX_MAX: u64 = 65536;
+pub const TYPE_PARAMETER_INDEX_MAX: u64 = 65535;
 
 pub const SIGNATURE_TOKEN_DEPTH_MAX: usize = 256;
 

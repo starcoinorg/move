@@ -35,45 +35,52 @@ fn type_contains_signer(
     loader: &crate::loader::Loader,
     ty: &Type,
     visited: &mut BTreeSet<move_vm_types::loaded_data::runtime_types::CachedStructIndex>,
-) -> bool {
+    budget: &mut u64,
+) -> PartialVMResult<bool> {
+    if *budget == 0 {
+        return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
+    }
+    *budget -= 1;
     match ty {
-        Type::Signer => true,
+        Type::Signer => Ok(true),
         Type::Reference(inner) | Type::MutableReference(inner) => {
-            type_contains_signer(loader, inner, visited)
+            type_contains_signer(loader, inner, visited, budget)
         }
-        Type::Vector(inner) => type_contains_signer(loader, inner, visited),
+        Type::Vector(inner) => type_contains_signer(loader, inner, visited, budget),
         Type::Struct(idx) => {
             if visited.insert(*idx) {
-                loader
-                    .get_struct_type(*idx)
-                    .map(|s| {
-                        s.fields
-                            .iter()
-                            .any(|f| type_contains_signer(loader, f, visited))
-                    })
-                    .unwrap_or(false)
-            } else {
-                false
+                let struct_ty = loader.get_struct_type(*idx).ok_or_else(|| {
+                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                        .with_message(format!("missing struct type for index {:?}", idx))
+                })?;
+                for f in &struct_ty.fields {
+                    if type_contains_signer(loader, f, visited, budget)? {
+                        return Ok(true);
+                    }
+                }
             }
+            Ok(false)
         }
         Type::StructInstantiation(idx, ty_args) => {
-            ty_args
-                .iter()
-                .any(|t| type_contains_signer(loader, t, visited))
-                || (if visited.insert(*idx) {
-                    loader
-                        .get_struct_type(*idx)
-                        .map(|s| {
-                            s.fields
-                                .iter()
-                                .any(|f| type_contains_signer(loader, f, visited))
-                        })
-                        .unwrap_or(false)
-                } else {
-                    false
-                })
+            for t in ty_args.iter() {
+                if type_contains_signer(loader, t, visited, budget)? {
+                    return Ok(true);
+                }
+            }
+            if visited.insert(*idx) {
+                let struct_ty = loader.get_struct_type(*idx).ok_or_else(|| {
+                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                        .with_message(format!("missing struct type for index {:?}", idx))
+                })?;
+                for f in &struct_ty.fields {
+                    if type_contains_signer(loader, f, visited, budget)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -204,10 +211,14 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
         let mut has_signer = false;
         let mut visited = BTreeSet::new();
         for (pos, raw_ty) in param_types.iter().enumerate() {
+            let mut subst_budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
+            let mut scan_budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
             let ty = raw_ty
-                .subst(type_arguments)
+                .subst_with_budget(type_arguments, &mut subst_budget)
                 .map_err(|e| e.finish(Location::Undefined))?;
-            if type_contains_signer(loader, &ty, &mut visited) {
+            if type_contains_signer(loader, &ty, &mut visited, &mut scan_budget)
+                .map_err(|e| e.finish(Location::Undefined))?
+            {
                 if pos != 0 || !matches!(raw_ty, Type::Signer) {
                     return Err(
                         PartialVMError::new(StatusCode::NUMBER_OF_SIGNER_ARGUMENTS_MISMATCH)
@@ -280,9 +291,17 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
 
         // deserialize the modules. Perform bounds check. After this indexes can be
         // used with the `[]` operator
+        let max_binary_format_version = self
+            .session
+            .runtime
+            .loader
+            .vm_config()
+            .max_binary_format_version;
         let compiled_modules = match modules
             .iter()
-            .map(|blob| CompiledModule::deserialize(blob))
+            .map(|blob| {
+                CompiledModule::deserialize_with_max_version(blob, max_binary_format_version)
+            })
             .collect::<PartialVMResult<Vec<_>>>()
         {
             Ok(modules) => modules,
@@ -448,7 +467,10 @@ impl<'r, 'l, R: MoveResolver> SessionAdapter<'r, 'l, R> {
         )?;
         let substituted_arg_tys = arg_tys
             .into_iter()
-            .map(|ty| ty.subst(&type_arguments))
+            .map(|ty| {
+                let mut subst_budget = crate::loader::MAX_TYPE_TO_LAYOUT_NODES;
+                ty.subst_with_budget(&type_arguments, &mut subst_budget)
+            })
             .collect::<PartialVMResult<Vec<_>>>()
             .map_err(|err| err.finish(Location::Undefined))?;
         let (_, _) = self
